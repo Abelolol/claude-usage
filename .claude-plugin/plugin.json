@@ -1,0 +1,8 @@
+{
+  "name": "usage",
+  "version": "1.0.0",
+  "description": "A usage line under the prompt (5-hour and 7-day usage, session cost) plus short alerts above it when Claude runs a skill, spawns a subagent or calls a third-party MCP tool.",
+  "author": { "name": "Abelolol" },
+  "license": "MIT",
+  "repository": "https://github.com/Abelolol/claude-usage"
+}
