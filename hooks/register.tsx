@@ -1,5 +1,53 @@
 import type { EngineInterface, Register } from 'claude-code'
 
+// ---- Cache timer ----
+
+// The main chat's prompt cache lasts 1 hour; a subagent's lasts 5 minutes.
+// The clock starts when a request is sent, and every new request renews it.
+const MAIN_TTL_MS = 3_600_000
+const AGENT_TTL_MS = 300_000
+const TICK_MS = 5_000
+
+let lastMainAt: number | undefined
+const agentAt = new Map<string, number>()
+let usageText = ''
+
+// Red shows when less than this is left.
+const RED_MS = 10 * 60_000
+
+// One unit only: hours, minutes or seconds.
+function fmt(ms: number): string {
+  const total = Math.max(0, Math.floor(ms / 1000))
+  if (total >= 3600) return `${Math.floor(total / 3600)}h`
+  if (total >= 60) return `${Math.floor(total / 60)}m`
+  return `${total}s`
+}
+
+function cacheText(now: number): string {
+  let main = 'cache —'
+  if (lastMainAt !== undefined) {
+    const left = MAIN_TTL_MS - (now - lastMainAt)
+    if (left <= 0) {
+      main = '⚫ cache expired'
+    } else {
+      main = `${left < RED_MS ? '🔴 ' : ''}cache ${fmt(left)}`
+    }
+  }
+  // The subagent that expires soonest, among those still warm.
+  let soonest: number | undefined
+  for (const [id, at] of agentAt) {
+    const left = AGENT_TTL_MS - (now - at)
+    if (left <= 0) agentAt.delete(id)
+    else if (soonest === undefined || left < soonest) soonest = left
+  }
+  return soonest === undefined ? main : `${main} · agent ${fmt(soonest)}`
+}
+
+async function render($: EngineInterface) {
+  const now = await $.clock.now()
+  $.ui.status([usageText, cacheText(now)].filter(Boolean).join(' · '))
+}
+
 // ---- Usage status line ----
 
 async function draw($: EngineInterface) {
@@ -9,7 +57,8 @@ async function draw($: EngineInterface) {
   const p = (r?: { percentUsed: number }) => (r ? r.percentUsed + '%' : '—')
   const c = usage.cost
   const cost = c ? `$${c.usd.toFixed(2)}${c.hasUnknownPrice ? '*' : ''}` : '—'
-  $.ui.status(`5h ${p(five)} · 7d ${p(week)} · cost ${cost}`)
+  usageText = `5h ${p(five)} · 7d ${p(week)} · cost ${cost}`
+  await render($)
 }
 
 // ---- Alerts above the prompt ----
@@ -84,6 +133,35 @@ export const register: Register = on => {
   // Usage status line.
   on('session.start', async ($, e, next) => {
     await draw($)
+    $.clock.every(TICK_MS, () => render($))
+    return next(e)
+  })
+
+  // A request just went out: that is when the cache clock starts over.
+  on('turn.step', async function* ($, e, next) {
+    const now = await $.clock.now()
+    if (e.agentId) agentAt.set(e.agentId, now)
+    else lastMainAt = now
+    void render($)
+    return yield* next(e)
+  })
+
+  // Before a message is sent: if the main cache has expired, ask first.
+  on('prompt.submit', async ($, e, next) => {
+    if (e.isMeta || e.origin.kind !== 'composer' || lastMainAt === undefined) return next(e)
+    const now = await $.clock.now()
+    const over = now - lastMainAt - MAIN_TTL_MS
+    if (over <= 0) return next(e)
+    const SEND = 'Send anyway'
+    const CANCEL = 'Cancel'
+    let answer = CANCEL
+    try {
+      answer = await $.ui.ask(
+        `The cache expired ${fmt(over)} ago. Sending now re-reads the whole conversation at full price. Send anyway?`,
+        { options: [SEND, CANCEL], header: 'Cache cold' },
+      )
+    } catch {}
+    if (answer !== SEND) return { drop: 'Not sent: the cache had expired.' }
     return next(e)
   })
 
