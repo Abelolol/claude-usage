@@ -34,6 +34,35 @@ claude plugin install usage --marketplace Abelolol/claude-usage
 - `SHOW_MS` in the same file sets how long an alert stays, and `MAX_ROWS` how many can stack.
 - `MAIN_TTL_MS`, `AGENT_TTL_MS` and `RED_MS` set the cache lifetimes and when the timer turns red.
 
+## T3 Code version
+
+`t3code/usage.patch` brings the same three features to [T3 Code](https://github.com/pingdotgg/t3code) as a custom desktop frontend. It needs a T3 Code build that has **View → Use Custom Frontend…** (Nightly `v0.1.16-nightly.20261211.6055` or later).
+
+It works with any provider T3 Code runs, such as Claude, Codex and Antigravity (Gemini).
+
+- **Usage line**, right-aligned under the prompt: `5h 16% · 7d 8% · cost $1.77 · cache 54m`.
+  - The limits come from T3's own usage-limit data for the selected provider. Each label shows the window's length, so a provider with other windows reads correctly.
+  - The cost estimates the main agent's work in this chat. It uses the per-model prices from T3's **Usage** page (including any custom prices), with a built-in Claude price table as a fallback. A `+` means some turns, such as subagent work, are not counted.
+  - The cache timer shows for Claude threads only, using the expiry T3 records for each Claude turn. It updates once a minute.
+- **Expired-cache check** (Claude only): sending after the cache expired opens a confirm dialog first.
+- **Alerts**, right-aligned above the prompt for four seconds, when the agent runs a skill, spawns a subagent or calls a third-party MCP tool. Claude skills are caught from its Skill tool; other agents' skills when they read a `SKILL.md`. T3 Code's own MCP tools stay quiet.
+
+Not ported: the 5-minute subagent cache timer and alerts for skills you type yourself. Antigravity support is untested.
+
+To use it, check out the tag that matches your installed T3 Code version, apply the patch and build:
+
+```sh
+git clone --branch v0.1.16-nightly.20261211.6055 https://github.com/pingdotgg/t3code.git
+cd t3code
+git apply /path/to/claude-usage/t3code/usage.patch
+vp i
+cd apps/web && vp build
+```
+
+Then choose **View → Use Custom Frontend…** in T3 Code and pick `apps/web/dist`. **View → Restore Bundled Frontend** switches back.
+
+To keep it working after T3 Code updates, commit the patch on a `usage` branch, tag its base (`git tag usage-base <tag>`), and run `t3code/update.sh`. It reads the installed app's version, moves the branch onto that release, reinstalls and rebuilds. It expects the checkout in a `t3code` folder next to this repository (or set `T3_CHECKOUT`), and stops without changing anything if the changes clash with the new release. The fallback Claude prices, hidden MCP servers and the red threshold are constants in `apps/web/src/components/chat/UsageLine.tsx`. The colors are `--color-usage-*` in `apps/web/src/index.css`.
+
 ## License
 
 MIT
