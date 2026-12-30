@@ -1,0 +1,602 @@
+diff --git a/apps/web/src/components/ChatView.tsx b/apps/web/src/components/ChatView.tsx
+index 32b98a0c..4a8f2222 100644
+--- a/apps/web/src/components/ChatView.tsx
++++ b/apps/web/src/components/ChatView.tsx
+@@ -1,4 +1,6 @@
+ import { m } from "../i18n/messages";
++import { UsageAlerts, UsageLine, formatSpan, promptCacheExpiresAt } from "./chat/UsageLine";
++import { requestConfirmDialog } from "../confirmDialog";
+ import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
+ import { useGT, useMessages, plural, part as gtPart } from "gt-react";
+ import { ChildThreadApprovals } from "./chat/ChildThreadApprovals";
+@@ -3530,7 +3532,22 @@ export default function ChatView(props: ChatViewProps) {
+     });
+   };
+   const onWorktreeSetupWorkLocallyStable = useStableCallback(onWorktreeSetupWorkLocally);
+-  const onComposerSendStable = useStableCallback(onSend);
++  // Sending after the prompt cache expired re-reads the whole conversation at full price.
++  const onSendCheckingCache: typeof onSend = async (...args) => {
++    const expiresAt =
++      isWorking || activeProviderStatus?.driver !== "claudeAgent"
++        ? null
++        : promptCacheExpiresAt(serverProjection);
++    const over = expiresAt === null ? 0 : Date.now() - expiresAt;
++    if (over > 0) {
++      const confirmed = await requestConfirmDialog(
++        `The cache expired ${formatSpan(over)} ago. Sending now re-reads the whole conversation at full price. Send anyway?`,
++      );
++      if (confirmed === false) return;
++    }
++    return onSend(...args);
++  };
++  const onComposerSendStable = useStableCallback(onSendCheckingCache);
+   const sendPreviewAnnotation = (
+     annotation: PreviewAnnotationPayload,
+     image: ComposerImageAttachment | null,
+@@ -4242,6 +4259,13 @@ export default function ChatView(props: ChatViewProps) {
+                   >
+                     <ChildThreadApprovals threadRef={activeThreadRef} />
+                     <div className="relative">
++                      {isDraftHeroState ? null : (
++                        <UsageAlerts
++                          key={routeThreadKey}
++                          items={serverVisibleTurnItems}
++                          projection={serverProjection}
++                        />
++                      )}
+                       <ComposerSurface.Shell contextRow={showComposerContextStrip}>
+                         <ComposerSurface.Host
+                           inert={queuedRunEdit.isSaving}
+@@ -4521,6 +4545,17 @@ export default function ChatView(props: ChatViewProps) {
+                           </div>
+                         </div>
+                       </ComposerSurface.Shell>
++                      {isDraftHeroState ? null : (
++                        <UsageLine
++                          environmentId={environmentId}
++                          projection={serverProjection}
++                          showCache={activeProviderStatus?.driver === "claudeAgent"}
++                          providerInstanceId={activeProviderInstanceId}
++                          model={activeUsageModel}
++                          providers={providerStatuses}
++                          sources={serverConfig?.usageLimitSources ?? EMPTY_USAGE_LIMIT_SOURCES}
++                        />
++                      )}
+                       {isDraftHeroState && composerBannerItems.length > 0 ? (
+                         // Out of flow, like the headline, so a notice never moves the centered composer.
+                         // Short windows keep the notice in flow so it can use the space above.
+diff --git a/apps/web/src/components/chat/UsageLine.tsx b/apps/web/src/components/chat/UsageLine.tsx
+new file mode 100644
+index 00000000..1fc9b331
+--- /dev/null
++++ b/apps/web/src/components/chat/UsageLine.tsx
+@@ -0,0 +1,421 @@
++import { formatReset, resetNotice } from "./usageReset";
++import { useAtomValue } from "@effect/atom-react";
++import type {
++  EnvironmentId,
++  ProviderInstanceId,
++  ServerProvider,
++  ServerProviderUsageWindow,
++  UsageLimitSourceSnapshots,
++  UsageSummary,
++} from "@t3tools/contracts";
++import type {
++  ThreadStructure,
++  ThreadStructureVisibleTurnItem,
++} from "@t3tools/client-runtime/state/models";
++import { claudeSkillInvocation, isJavaScriptReplTool } from "@t3tools/shared/toolActivity";
++import { makeWindow } from "@t3tools/shared/usageFormat";
++import { AsyncResult } from "effect/reactivity";
++import { useEffect, useRef, useState, type ReactNode } from "react";
++
++import { useNowMinute } from "../../hooks/useNowMinute";
++import { serverEnvironment } from "../../state/server";
++import { resolveThreadDetailsLimits } from "./ThreadDetailsUsage.logic";
++
++// Red shows when less than this is left.
++const RED_MS = 10 * 60_000;
++
++/** The main conversation's prompt cache expiry, from the newest turn that reported one. */
++export function promptCacheExpiresAt(projection: ThreadStructure | null): number | null {
++  if (projection === null) return null;
++  const activeId = projection.thread.activeProviderThreadId;
++  let latest: number | null = null;
++  for (const turn of projection.providerTurns) {
++    if (activeId !== null && turn.providerThreadId !== activeId) continue;
++    const at = turn.tokenUsage?.promptCacheExpiresAt;
++    if (at === undefined) continue;
++    const ms = Date.parse(at);
++    if (Number.isFinite(ms) && (latest === null || ms > latest)) latest = ms;
++  }
++  return latest;
++}
++
++// One unit only: hours, minutes or seconds.
++export function formatSpan(ms: number): string {
++  const total = Math.max(0, Math.floor(ms / 1000));
++  if (total >= 3600) return `${Math.floor(total / 3600)}h`;
++  if (total >= 60) return `${Math.floor(total / 60)}m`;
++  return `${total}s`;
++}
++
++// The percentage turns red above this.
++const HOT_PERCENT = 90;
++
++type UsagePart = { readonly label: string; readonly value: ReactNode };
++
++function cachePart(expiresAt: number | null, now: number): UsagePart | null {
++  if (expiresAt === null) return null;
++  const left = expiresAt - now;
++  // oxlint-disable-next-line t3code/no-untranslated-copy -- Personal mod, English only like the rest of the line.
++  if (left <= 0) return { label: "⚫ cache", value: "expired" };
++  // The clock ticks once a minute, so the last minute reads as "<1m".
++  const value = left < 60_000 ? "<1m" : formatSpan(left);
++  return { label: `${left < RED_MS ? "🔴 " : ""}cache`, value };
++}
++
++// Fallback when the Usage page has no rates for a model yet. USD per million tokens: input,
++// output, cache read. First matching prefix wins, so longer ids come first.
++const CLAUDE_PRICES: ReadonlyArray<readonly [string, number, number, number]> = [
++  ["claude-fable-5-2", 8, 40, 0.2],
++  ["claude-mythos-5-2", 8, 40, 0.2],
++  ["claude-fable-5-1", 10, 50, 1],
++  ["claude-mythos-5-1", 10, 50, 1],
++  ["claude-fable-5", 10, 50, 1],
++  ["claude-opus-5-5", 4, 20, 0.2],
++  ["claude-opus-5", 5, 25, 0.5],
++  ["claude-opus-4", 5, 25, 0.5],
++  ["claude-sonnet-5-5", 2, 10, 0.1],
++  ["claude-sonnet-5", 2, 10, 0.2],
++  ["claude-sonnet-4", 3, 15, 0.3],
++  ["claude-haiku-5-5", 0.1, 0.5, 0.01],
++  ["claude-haiku-4", 1, 5, 0.1],
++];
++
++/** USD per token. */
++type Rates = {
++  readonly input: number;
++  readonly cacheRead: number;
++  readonly cacheWrite: number;
++  readonly output: number;
++};
++export type ModelRates = ReadonlyMap<string, Rates>;
++
++function modelKey(model: string): string {
++  return model.toLowerCase().replace(/^.*\//u, "");
++}
++
++/** Per-model rates the Usage page priced with, read back from its cost and token totals. */
++export function ratesFromSummary(summary: UsageSummary | null): ModelRates {
++  const sums = new Map<string, { cost: number[]; tokens: number[] }>();
++  for (const bucket of summary?.buckets ?? []) {
++    const cost = bucket.categoryCostUsd;
++    if (cost === undefined || bucket.costSource !== "modelPriced") continue;
++    const key = modelKey(bucket.model);
++    const sum = sums.get(key) ?? { cost: [0, 0, 0, 0], tokens: [0, 0, 0, 0] };
++    const { totals } = bucket;
++    [cost.input, cost.cacheRead, cost.cacheWrite, cost.output].forEach((v, i) => {
++      sum.cost[i]! += v;
++    });
++    [
++      totals.uncachedInputTokens,
++      totals.cachedInputTokens,
++      totals.cacheCreationTokens,
++      totals.outputTokens,
++    ].forEach((v, i) => {
++      sum.tokens[i]! += v;
++    });
++    sums.set(key, sum);
++  }
++  const rates = new Map<string, Rates>();
++  for (const [key, { cost, tokens }] of sums) {
++    const rate = (i: number) => (tokens[i]! > 0 ? cost[i]! / tokens[i]! : null);
++    const input = rate(0);
++    const output = rate(3);
++    if (input === null || output === null) continue;
++    rates.set(key, {
++      input,
++      output,
++      cacheRead: rate(1) ?? input * 0.1,
++      cacheWrite: rate(2) ?? input * 2,
++    });
++  }
++  return rates;
++}
++
++function ratesFor(model: string | undefined, known: ModelRates): Rates | null {
++  if (model === undefined) return null;
++  const id = modelKey(model);
++  const exact = known.get(id);
++  if (exact) return exact;
++  for (const [key, rates] of known) if (id.startsWith(key) || key.startsWith(id)) return rates;
++  const claude = CLAUDE_PRICES.find(([prefix]) => id.startsWith(prefix));
++  if (claude === undefined) return null;
++  const [, input, output, read] = claude;
++  // Claude's main chat writes the 1-hour cache, billed at 2x input.
++  return {
++    input: input / 1e6,
++    output: output / 1e6,
++    cacheRead: read / 1e6,
++    cacheWrite: (input * 2) / 1e6,
++  };
++}
++
++const NO_RATES: ModelRates = new Map();
++
++/** Rates from the last 30 days of the Usage page's data, shared with that page's cache. */
++function useModelRates(environmentId: EnvironmentId, nowMinute: string): ModelRates {
++  const input = makeWindow(30, new Date(Date.parse(`${nowMinute}:00Z`)));
++  const result = useAtomValue(serverEnvironment.usageSummary({ environmentId, input }));
++  const summary = AsyncResult.getOrElse(result, () => null);
++  const [cached, setCached] = useState<{ summary: UsageSummary | null; rates: ModelRates }>({
++    summary: null,
++    rates: NO_RATES,
++  });
++  if (summary === cached.summary) return cached.rates;
++  const next = { summary, rates: summary === null ? NO_RATES : ratesFromSummary(summary) };
++  setCached(next);
++  return next.rates;
++}
++
++/** Main-agent cost of this chat, estimated at API rates. Null when nothing could be priced. */
++export function estimateThreadCost(
++  projection: ThreadStructure | null,
++  fallbackModel: string | null,
++  known: ModelRates = NO_RATES,
++): { readonly usd: number; readonly partial: boolean } | null {
++  if (projection === null) return null;
++  let usd = 0;
++  let priced = false;
++  let partial = false;
++  for (const turn of projection.providerTurns) {
++    const usage = turn.turnTokenUsage;
++    if (usage === undefined || usage.localCommand === true) continue;
++    const rates = ratesFor(turn.model ?? usage.models?.[0] ?? fallbackModel ?? undefined, known);
++    if (rates === null || usage.inputTokens === undefined || usage.outputTokens === undefined) {
++      partial = true;
++      continue;
++    }
++    const cached = usage.cachedInputTokens ?? 0;
++    const written = usage.cacheCreationTokens ?? 0;
++    const fresh = Math.max(0, usage.inputTokens - cached - written);
++    usd +=
++      fresh * rates.input +
++      written * rates.cacheWrite +
++      cached * rates.cacheRead +
++      usage.outputTokens * rates.output;
++    priced = true;
++    if (usage.usageStatus !== "complete" || usage.hasSubagents) partial = true;
++  }
++  return priced ? { usd, partial } : null;
++}
++
++function pickWindow(
++  windows: readonly ServerProviderUsageWindow[],
++  kind: ServerProviderUsageWindow["kind"],
++) {
++  const ofKind = windows.filter((window) => window.kind === kind);
++  return ofKind.find((window) => window.modelIds === undefined) ?? ofKind[0] ?? null;
++}
++
++function windowLabel(window: ServerProviderUsageWindow, fallback: string): string {
++  const mins = window.windowDurationMins;
++  if (mins === undefined || mins <= 0) return fallback;
++  if (mins % 1440 === 0) return `${mins / 1440}d`;
++  if (mins % 60 === 0) return `${mins / 60}h`;
++  return `${mins}m`;
++}
++
++function limitParts(windows: readonly ServerProviderUsageWindow[], now: number): UsagePart[] {
++  const session = pickWindow(windows, "session");
++  const weekly = pickWindow(windows, "weekly");
++  if (session === null && weekly === null) return [];
++  return [
++    { window: session, fallback: "5h" },
++    { window: weekly, fallback: "7d" },
++  ].flatMap(({ window, fallback }) => {
++    if (window === null) return [];
++    const resetsAt = window.resetsAt === undefined ? Number.NaN : Date.parse(window.resetsAt);
++    const label = windowLabel(window, fallback);
++    // The provider keeps reporting the old window's usage until it refreshes, so a window whose
++    // reset time has passed is already back at zero.
++    const reset = Number.isFinite(resetsAt) && resetsAt <= now;
++    const used = reset ? 0 : window.usedPercent;
++    const percent = (
++      <span className={used > HOT_PERCENT ? "text-usage-hot" : undefined}>{Math.round(used)}%</span>
++    );
++    // Without a reset time there is no countdown, so only the percentage shows.
++    if (!Number.isFinite(resetsAt)) return [{ label, value: percent }];
++    const left = reset ? "reset" : formatReset(resetsAt - now);
++    return [
++      {
++        label: `${label} ↻`,
++        value: (
++          <>
++            {left} ({percent})
++          </>
++        ),
++      },
++    ];
++  });
++}
++
++/** A quiet line under the composer: limits, this chat's estimated cost, and the cache timer. */
++export function UsageLine(props: {
++  readonly environmentId: EnvironmentId;
++  readonly projection: ThreadStructure | null;
++  readonly showCache: boolean;
++  readonly providerInstanceId: ProviderInstanceId | null;
++  readonly model: string | null;
++  readonly providers: readonly ServerProvider[];
++  readonly sources: UsageLimitSourceSnapshots;
++}) {
++  const nowMinute = useNowMinute();
++  const now = Date.parse(`${nowMinute}:00Z`);
++  const rates = useModelRates(props.environmentId, nowMinute);
++  const cost = estimateThreadCost(props.projection, props.model, rates);
++  const costValue = cost === null ? null : `$${cost.usd.toFixed(2)}${cost.partial ? "+" : ""}`;
++  const resolved = resolveThreadDetailsLimits(
++    props.providerInstanceId,
++    props.model,
++    props.providers,
++    props.sources,
++    now,
++  );
++  const limits = resolved?.kind === "instance" ? resolved.limits : undefined;
++  const notice =
++    limits?.unavailable || limits?.needsUsageAccess ? null : resetNotice(limits?.resetCredits, now);
++  const parts = [
++    ...limitParts(limits?.windows ?? [], now),
++    costValue === null ? null : { label: "cost", value: costValue },
++    props.showCache ? cachePart(promptCacheExpiresAt(props.projection), now) : null,
++  ].filter((part): part is UsagePart => part !== null);
++  if (parts.length === 0 && !notice) return null;
++  return (
++    <div data-usage-line="true" className="flex justify-end">
++      <div className="max-w-full text-right rounded-b-lg bg-usage-line-surface px-3 py-1.5 text-usage-line text-xs tabular-nums">
++        <div className="truncate">
++          {parts.map((part, index) => (
++            <span key={part.label}>
++              {index > 0 ? " · " : null}
++              <span className="text-usage-label">{part.label}</span> {part.value}
++            </span>
++          ))}
++        </div>
++        {notice && (
++          <div>
++            <span className="text-usage-reset">{notice.message}</span>
++            {notice.expiry && <span> · {notice.expiry}</span>}
++          </div>
++        )}
++      </div>
++    </div>
++  );
++}
++
++type AlertKind = "skill" | "agent" | "mcp";
++type Alert = { readonly id: string; readonly kind: AlertKind; readonly label: string };
++
++const MAX_ROWS = 3;
++const SHOW_MS = 4_000;
++
++const KIND_LABEL: Record<AlertKind, string> = {
++  skill: "skill",
++  agent: "agent spawned",
++  mcp: "mcp",
++};
++
++// T3 Code's own MCP server and built-in ones do not alert. Add a server name to hide it.
++const BUILT_IN_SERVERS = new Set(["t3-code", "claude-artifacts"]);
++
++function firstLine(text: string, max = 60): string {
++  const line = text.trim().split("\n", 1)[0] ?? "";
++  return line.length > max ? `${line.slice(0, max - 1)}…` : line;
++}
++
++// Codex and other agents load a skill by reading its SKILL.md.
++const SKILL_FILE = /[\\/]skills[\\/]([\w.-]+)[\\/]SKILL\.md\b/u;
++
++function skillFileRead(text: string) {
++  const name = SKILL_FILE.exec(text)?.[1];
++  return name === undefined ? null : ({ kind: "skill", label: `/${name}` } as const);
++}
++
++// Claude names MCP tools mcp__server__tool; Codex names them server.tool.
++function mcpServerTool(toolName: string): readonly [string, string] | null {
++  const [prefix, server = "", ...rest] = toolName.split("__");
++  if (prefix === "mcp" && rest.length > 0) return [server, rest.join("__")];
++  const dotted = /^([\w-]+)\.([\w-]+)$/u.exec(toolName);
++  if (dotted === null || isJavaScriptReplTool(toolName)) return null;
++  return [dotted[1]!, dotted[2]!];
++}
++
++function alertFor(row: ThreadStructureVisibleTurnItem, projection: ThreadStructure | null) {
++  const item = row.item;
++  if (item.type === "subagent") {
++    const title = projection?.subagents.find((agent) => agent.id === item.subagentId)?.title;
++    return { kind: "agent", label: title ?? firstLine(item.prompt) } as const;
++  }
++  if (item.type === "command_execution") return skillFileRead(item.input);
++  if (item.type !== "dynamic_tool" || item.toolName === null) return null;
++  const skill = claudeSkillInvocation(item.toolName, item.input);
++  if (skill) return { kind: "skill", label: `/${skill.name}` } as const;
++  const mcp = mcpServerTool(item.toolName);
++  if (mcp === null) return skillFileRead(JSON.stringify(item.input) ?? "");
++  const [server, tool] = mcp;
++  if (BUILT_IN_SERVERS.has(server) || server.startsWith("ccd_")) return null;
++  if (/^[0-9a-f]{8}-[0-9a-f]{4}-/u.test(server)) return null;
++  return { kind: "mcp", label: `${server} › ${tool}` } as const;
++}
++
++/** Short notices when the agent runs a skill, spawns a subagent or calls a third-party MCP tool. */
++export function UsageAlerts(props: {
++  readonly items: ReadonlyArray<ThreadStructureVisibleTurnItem>;
++  readonly projection: ThreadStructure | null;
++}) {
++  const [alerts, setAlerts] = useState<readonly Alert[]>([]);
++  // History already on screen when the thread opens is not news. Callers key this by thread.
++  const seen = useRef<Set<string> | null>(null);
++  const timers = useRef(new Set<number>());
++
++  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Pending alert timers must not outlive the view.
++  useEffect(() => {
++    const pending = timers.current;
++    return () => {
++      for (const timer of pending) window.clearTimeout(timer);
++      pending.clear();
++    };
++  }, []);
++
++  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Alerts follow items streamed from the server and expire on a timer.
++  useEffect(() => {
++    if (seen.current === null) {
++      seen.current = new Set(props.items.map((row) => row.item.id));
++      return;
++    }
++    const fresh: Alert[] = [];
++    for (const row of props.items) {
++      if (seen.current.has(row.item.id)) continue;
++      seen.current.add(row.item.id);
++      const alert = alertFor(row, props.projection);
++      if (alert && !fresh.some((other) => other.label === alert.label)) {
++        fresh.push({ id: row.item.id, ...alert });
++      }
++    }
++    if (fresh.length === 0) return;
++    // oxlint-disable-next-line react/set-state-in-effect -- New server items are the external event.
++    setAlerts((prev) => [...prev, ...fresh].slice(-MAX_ROWS));
++    const ids = new Set(fresh.map((alert) => alert.id));
++    const timer = window.setTimeout(() => {
++      timers.current.delete(timer);
++      setAlerts((prev) => prev.filter((alert) => !ids.has(alert.id)));
++    }, SHOW_MS);
++    timers.current.add(timer);
++  }, [props.items, props.projection]);
++
++  if (alerts.length === 0) return null;
++  return (
++    <div
++      data-usage-alerts="true"
++      className="pointer-events-none absolute inset-x-0 bottom-full flex flex-col items-end gap-1 px-3 pb-2 text-xs"
++    >
++      {alerts.map((alert) => (
++        <div key={alert.id} className="max-w-full truncate rounded-lg bg-usage-alert px-3 py-1.5">
++          <span className="font-semibold text-foreground">{KIND_LABEL[alert.kind]}</span>
++          <span className="text-muted-foreground">
++            {"  "}
++            {alert.label}
++          </span>
++        </div>
++      ))}
++    </div>
++  );
++}
+diff --git a/apps/web/src/components/chat/usageReset.test.ts b/apps/web/src/components/chat/usageReset.test.ts
+new file mode 100644
+index 00000000..934b523d
+--- /dev/null
++++ b/apps/web/src/components/chat/usageReset.test.ts
+@@ -0,0 +1,40 @@
++import { expect, it } from "vitest";
++import { resetNotice } from "./usageReset";
++
++const now = Date.parse("2026-12-30T00:00:00Z");
++const expiresAt = "2026-12-30T06:00:00Z";
++const weekly = { label: "Weekly reset", availableCount: 1, creditId: "w", description: "Weekly" };
++const session = { ...weekly, creditId: "s", label: "5-hour reset" };
++
++it("hides missing, used and expired credits", () => {
++  expect(resetNotice(undefined, now)).toBeNull();
++  expect(resetNotice({ availableCount: 0 }, now)).toBeNull();
++  expect(
++    resetNotice({ availableCount: 1, nextExpiresAt: expiresAt }, Date.parse(expiresAt)),
++  ).toBeNull();
++});
++
++it("shows a typed grant with its own expiry", () => {
++  expect(resetNotice({ availableCount: 1, options: [{ ...weekly, expiresAt }] }, now)).toEqual({
++    message: "Free weekly reset available",
++    expiry: "Expires in 6h",
++  });
++});
++
++it("omits missing expiry and distinguishes mixed grants", () => {
++  expect(resetNotice({ availableCount: 1, options: [session] }, now)).toEqual({
++    message: "Free 5h reset available",
++    expiry: null,
++  });
++  expect(resetNotice({ availableCount: 2, options: [session, weekly] }, now)).toEqual({
++    message: "2 free resets available",
++    expiry: null,
++  });
++});
++
++it("uses the provider total and next expiry without guessing a window", () => {
++  expect(resetNotice({ availableCount: 2, nextExpiresAt: expiresAt }, now)).toEqual({
++    message: "2 free resets available",
++    expiry: "Next expires in 6h",
++  });
++});
+diff --git a/apps/web/src/components/chat/usageReset.ts b/apps/web/src/components/chat/usageReset.ts
+new file mode 100644
+index 00000000..2df30cf4
+--- /dev/null
++++ b/apps/web/src/components/chat/usageReset.ts
+@@ -0,0 +1,39 @@
++import type { ServerProviderResetCredits } from "@t3tools/contracts";
++
++/** Time left, two units at most: days and hours, hours and minutes, or minutes alone. */
++export function formatReset(ms: number): string {
++  const minutes = Math.floor(Math.max(0, ms) / 60_000);
++  // The clock ticks once a minute, so the last minute reads as "<1m".
++  if (minutes < 1) return "<1m";
++  if (minutes >= 1440)
++    return `${Math.floor(minutes / 1440)}d ${Math.floor((minutes % 1440) / 60)}h`;
++  if (minutes >= 60) return `${Math.floor(minutes / 60)}h ${minutes % 60}m`;
++  return `${minutes}m`;
++}
++
++const resetLabels = new Map([
++  ["5-hour reset", "5h "],
++  ["Weekly reset", "weekly "],
++  ["Full reset", "full "],
++  ["Fable reset", "Fable "],
++]);
++
++export function resetNotice(credits: ServerProviderResetCredits | undefined, now: number) {
++  if (!credits?.availableCount) return null;
++  const options = credits.options?.filter((option) => option.availableCount > 0);
++  const single = options?.length === 1 ? options[0] : undefined;
++  const count = credits.availableCount;
++  const kind = single?.availableCount === count ? (resetLabels.get(single.label) ?? "") : "";
++  const message =
++    count === 1 ? `Free ${kind}reset available` : `${count} free ${kind}resets available`;
++
++  // Once any grant expires the total may be stale until the next provider refresh.
++  const expiries = [credits.nextExpiresAt, ...(options ?? []).map((option) => option.expiresAt)]
++    .flatMap((value) => (value ? [Date.parse(value)] : []))
++    .filter(Number.isFinite);
++  if (!expiries.length) return { message, expiry: null };
++  const remaining = Math.min(...expiries) - now;
++  if (remaining <= 0) return null;
++  const time = formatReset(remaining).replace(/ 0[hm]$/, "");
++  return { message, expiry: `${count === 1 ? "Expires" : "Next expires"} in ${time}` };
++}
+diff --git a/apps/web/src/index.css b/apps/web/src/index.css
+index 470d9ed6..360b6dae 100644
+--- a/apps/web/src/index.css
++++ b/apps/web/src/index.css
+@@ -187,6 +187,12 @@ html[data-mobile-composer-route-transition="true"]::view-transition-old(t3-mobil
+     -apple-system, BlinkMacSystemFont, "Inter Variable", "Segoe UI", system-ui, sans-serif;
+   --font-mono:
+     ui-monospace, "SF Mono", "SFMono-Regular", Menlo, Consolas, "Liberation Mono", monospace;
++  --color-usage-line: #a3a5ac;
++  --color-usage-label: #f8f8f2;
++  --color-usage-hot: #ff5555;
++  --color-usage-reset: #74e8b2;
++  --color-usage-line-surface: #282a36;
++  --color-usage-alert: #21222c;
+ }
+ 
+ @theme inline {
