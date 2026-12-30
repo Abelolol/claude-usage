@@ -40,14 +40,15 @@ claude plugin install usage --marketplace Abelolol/claude-usage
 
 It works with any provider T3 Code runs, such as Claude, Codex and Antigravity (Gemini).
 
-- **Usage line**, right-aligned under the prompt: `5h 16% · 7d 8% · cost $1.77 · cache 54m`.
+- **Usage line**, right-aligned under the prompt: `5h ↻ 2h 14m (16%) · 7d ↻ 3d 6h (8%) · cost $1.77 · cache 54m`.
   - The limits come from T3's own usage-limit data for the selected provider. Each label shows the window's length, so a provider with other windows reads correctly.
+  - A mint-green second line appears only when T3 reports available reset credits for the selected account. For example, `Free weekly reset available · Expires in 6h`. Claude can identify the reset type. Codex supplies a count, so you may see `2 free resets available`. Unknown expiry dates are omitted. The notice hides when a reported expiry passes until refreshed data confirms what's left. This is informational and never spends a credit.
   - The cost estimates the main agent's work in this chat. It uses the per-model prices from T3's **Usage** page (including any custom prices), with a built-in Claude price table as a fallback. A `+` means some turns, such as subagent work, are not counted.
   - The cache timer shows for Claude threads only, using the expiry T3 records for each Claude turn. It updates once a minute.
 - **Expired-cache check** (Claude only): sending after the cache expired opens a confirm dialog first.
 - **Alerts**, right-aligned above the prompt for four seconds, when the agent runs a skill, spawns a subagent or calls a third-party MCP tool. Claude skills are caught from its Skill tool; other agents' skills when they read a `SKILL.md`. T3 Code's own MCP tools stay quiet.
 
-Not ported: the 5-minute subagent cache timer and alerts for skills you type yourself. Antigravity support is untested.
+Not ported: the 5-minute subagent cache timer and alerts for skills you type yourself. Antigravity support is untested. The pinned T3 version has no Antigravity reset credit source.
 
 To use it, check out the tag that matches your installed T3 Code version, apply the patch and build:
 
@@ -58,6 +59,8 @@ git apply /path/to/claude-usage/t3code/usage.patch
 vp i
 cd apps/web && vp build
 ```
+
+To test reset notices after applying the patch, run `vp test run src/components/chat/usageReset.test.ts` from `apps/web`.
 
 Then choose **View → Use Custom Frontend…** in T3 Code and pick `apps/web/dist`. **View → Restore Bundled Frontend** switches back.
 

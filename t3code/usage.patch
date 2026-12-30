@@ -67,10 +67,11 @@ index 32b98a0c..4a8f2222 100644
                          // Short windows keep the notice in flow so it can use the space above.
 diff --git a/apps/web/src/components/chat/UsageLine.tsx b/apps/web/src/components/chat/UsageLine.tsx
 new file mode 100644
-index 00000000..14b5926e
+index 00000000..1fc9b331
 --- /dev/null
 +++ b/apps/web/src/components/chat/UsageLine.tsx
-@@ -0,0 +1,387 @@
+@@ -0,0 +1,421 @@
++import { formatReset, resetNotice } from "./usageReset";
 +import { useAtomValue } from "@effect/atom-react";
 +import type {
 +  EnvironmentId,
@@ -87,7 +88,7 @@ index 00000000..14b5926e
 +import { claudeSkillInvocation, isJavaScriptReplTool } from "@t3tools/shared/toolActivity";
 +import { makeWindow } from "@t3tools/shared/usageFormat";
 +import { AsyncResult } from "effect/reactivity";
-+import { useEffect, useRef, useState } from "react";
++import { useEffect, useRef, useState, type ReactNode } from "react";
 +
 +import { useNowMinute } from "../../hooks/useNowMinute";
 +import { serverEnvironment } from "../../state/server";
@@ -119,7 +120,10 @@ index 00000000..14b5926e
 +  return `${total}s`;
 +}
 +
-+type UsagePart = { readonly label: string; readonly value: string };
++// The percentage turns red above this.
++const HOT_PERCENT = 90;
++
++type UsagePart = { readonly label: string; readonly value: ReactNode };
 +
 +function cachePart(expiresAt: number | null, now: number): UsagePart | null {
 +  if (expiresAt === null) return null;
@@ -283,26 +287,38 @@ index 00000000..14b5926e
 +  return `${mins}m`;
 +}
 +
-+function limitParts(
-+  providerInstanceId: ProviderInstanceId | null,
-+  model: string | null,
-+  providers: readonly ServerProvider[],
-+  sources: UsageLimitSourceSnapshots,
-+  now: number,
-+): UsagePart[] {
-+  const resolved = resolveThreadDetailsLimits(providerInstanceId, model, providers, sources, now);
-+  if (resolved?.kind !== "instance") return [];
-+  const session = pickWindow(resolved.limits.windows, "session");
-+  const weekly = pickWindow(resolved.limits.windows, "weekly");
++function limitParts(windows: readonly ServerProviderUsageWindow[], now: number): UsagePart[] {
++  const session = pickWindow(windows, "session");
++  const weekly = pickWindow(windows, "weekly");
 +  if (session === null && weekly === null) return [];
 +  return [
 +    { window: session, fallback: "5h" },
 +    { window: weekly, fallback: "7d" },
-+  ].flatMap(({ window, fallback }) =>
-+    window === null
-+      ? []
-+      : [{ label: windowLabel(window, fallback), value: `${Math.round(window.usedPercent)}%` }],
-+  );
++  ].flatMap(({ window, fallback }) => {
++    if (window === null) return [];
++    const resetsAt = window.resetsAt === undefined ? Number.NaN : Date.parse(window.resetsAt);
++    const label = windowLabel(window, fallback);
++    // The provider keeps reporting the old window's usage until it refreshes, so a window whose
++    // reset time has passed is already back at zero.
++    const reset = Number.isFinite(resetsAt) && resetsAt <= now;
++    const used = reset ? 0 : window.usedPercent;
++    const percent = (
++      <span className={used > HOT_PERCENT ? "text-usage-hot" : undefined}>{Math.round(used)}%</span>
++    );
++    // Without a reset time there is no countdown, so only the percentage shows.
++    if (!Number.isFinite(resetsAt)) return [{ label, value: percent }];
++    const left = reset ? "reset" : formatReset(resetsAt - now);
++    return [
++      {
++        label: `${label} ↻`,
++        value: (
++          <>
++            {left} ({percent})
++          </>
++        ),
++      },
++    ];
++  });
 +}
 +
 +/** A quiet line under the composer: limits, this chat's estimated cost, and the cache timer. */
@@ -320,21 +336,39 @@ index 00000000..14b5926e
 +  const rates = useModelRates(props.environmentId, nowMinute);
 +  const cost = estimateThreadCost(props.projection, props.model, rates);
 +  const costValue = cost === null ? null : `$${cost.usd.toFixed(2)}${cost.partial ? "+" : ""}`;
++  const resolved = resolveThreadDetailsLimits(
++    props.providerInstanceId,
++    props.model,
++    props.providers,
++    props.sources,
++    now,
++  );
++  const limits = resolved?.kind === "instance" ? resolved.limits : undefined;
++  const notice =
++    limits?.unavailable || limits?.needsUsageAccess ? null : resetNotice(limits?.resetCredits, now);
 +  const parts = [
-+    ...limitParts(props.providerInstanceId, props.model, props.providers, props.sources, now),
++    ...limitParts(limits?.windows ?? [], now),
 +    costValue === null ? null : { label: "cost", value: costValue },
 +    props.showCache ? cachePart(promptCacheExpiresAt(props.projection), now) : null,
 +  ].filter((part): part is UsagePart => part !== null);
-+  if (parts.length === 0) return null;
++  if (parts.length === 0 && !notice) return null;
 +  return (
 +    <div data-usage-line="true" className="flex justify-end">
-+      <div className="max-w-full truncate rounded-b-lg bg-usage-line-surface px-3 py-1.5 text-usage-line text-xs tabular-nums">
-+        {parts.map((part, index) => (
-+          <span key={part.label}>
-+            {index > 0 ? " · " : null}
-+            <span className="text-usage-label">{part.label}</span> {part.value}
-+          </span>
-+        ))}
++      <div className="max-w-full text-right rounded-b-lg bg-usage-line-surface px-3 py-1.5 text-usage-line text-xs tabular-nums">
++        <div className="truncate">
++          {parts.map((part, index) => (
++            <span key={part.label}>
++              {index > 0 ? " · " : null}
++              <span className="text-usage-label">{part.label}</span> {part.value}
++            </span>
++          ))}
++        </div>
++        {notice && (
++          <div>
++            <span className="text-usage-reset">{notice.message}</span>
++            {notice.expiry && <span> · {notice.expiry}</span>}
++          </div>
++        )}
 +      </div>
 +    </div>
 +  );
@@ -458,16 +492,109 @@ index 00000000..14b5926e
 +    </div>
 +  );
 +}
+diff --git a/apps/web/src/components/chat/usageReset.test.ts b/apps/web/src/components/chat/usageReset.test.ts
+new file mode 100644
+index 00000000..934b523d
+--- /dev/null
++++ b/apps/web/src/components/chat/usageReset.test.ts
+@@ -0,0 +1,40 @@
++import { expect, it } from "vitest";
++import { resetNotice } from "./usageReset";
++
++const now = Date.parse("2026-12-30T00:00:00Z");
++const expiresAt = "2026-12-30T06:00:00Z";
++const weekly = { label: "Weekly reset", availableCount: 1, creditId: "w", description: "Weekly" };
++const session = { ...weekly, creditId: "s", label: "5-hour reset" };
++
++it("hides missing, used and expired credits", () => {
++  expect(resetNotice(undefined, now)).toBeNull();
++  expect(resetNotice({ availableCount: 0 }, now)).toBeNull();
++  expect(
++    resetNotice({ availableCount: 1, nextExpiresAt: expiresAt }, Date.parse(expiresAt)),
++  ).toBeNull();
++});
++
++it("shows a typed grant with its own expiry", () => {
++  expect(resetNotice({ availableCount: 1, options: [{ ...weekly, expiresAt }] }, now)).toEqual({
++    message: "Free weekly reset available",
++    expiry: "Expires in 6h",
++  });
++});
++
++it("omits missing expiry and distinguishes mixed grants", () => {
++  expect(resetNotice({ availableCount: 1, options: [session] }, now)).toEqual({
++    message: "Free 5h reset available",
++    expiry: null,
++  });
++  expect(resetNotice({ availableCount: 2, options: [session, weekly] }, now)).toEqual({
++    message: "2 free resets available",
++    expiry: null,
++  });
++});
++
++it("uses the provider total and next expiry without guessing a window", () => {
++  expect(resetNotice({ availableCount: 2, nextExpiresAt: expiresAt }, now)).toEqual({
++    message: "2 free resets available",
++    expiry: "Next expires in 6h",
++  });
++});
+diff --git a/apps/web/src/components/chat/usageReset.ts b/apps/web/src/components/chat/usageReset.ts
+new file mode 100644
+index 00000000..2df30cf4
+--- /dev/null
++++ b/apps/web/src/components/chat/usageReset.ts
+@@ -0,0 +1,39 @@
++import type { ServerProviderResetCredits } from "@t3tools/contracts";
++
++/** Time left, two units at most: days and hours, hours and minutes, or minutes alone. */
++export function formatReset(ms: number): string {
++  const minutes = Math.floor(Math.max(0, ms) / 60_000);
++  // The clock ticks once a minute, so the last minute reads as "<1m".
++  if (minutes < 1) return "<1m";
++  if (minutes >= 1440)
++    return `${Math.floor(minutes / 1440)}d ${Math.floor((minutes % 1440) / 60)}h`;
++  if (minutes >= 60) return `${Math.floor(minutes / 60)}h ${minutes % 60}m`;
++  return `${minutes}m`;
++}
++
++const resetLabels = new Map([
++  ["5-hour reset", "5h "],
++  ["Weekly reset", "weekly "],
++  ["Full reset", "full "],
++  ["Fable reset", "Fable "],
++]);
++
++export function resetNotice(credits: ServerProviderResetCredits | undefined, now: number) {
++  if (!credits?.availableCount) return null;
++  const options = credits.options?.filter((option) => option.availableCount > 0);
++  const single = options?.length === 1 ? options[0] : undefined;
++  const count = credits.availableCount;
++  const kind = single?.availableCount === count ? (resetLabels.get(single.label) ?? "") : "";
++  const message =
++    count === 1 ? `Free ${kind}reset available` : `${count} free ${kind}resets available`;
++
++  // Once any grant expires the total may be stale until the next provider refresh.
++  const expiries = [credits.nextExpiresAt, ...(options ?? []).map((option) => option.expiresAt)]
++    .flatMap((value) => (value ? [Date.parse(value)] : []))
++    .filter(Number.isFinite);
++  if (!expiries.length) return { message, expiry: null };
++  const remaining = Math.min(...expiries) - now;
++  if (remaining <= 0) return null;
++  const time = formatReset(remaining).replace(/ 0[hm]$/, "");
++  return { message, expiry: `${count === 1 ? "Expires" : "Next expires"} in ${time}` };
++}
 diff --git a/apps/web/src/index.css b/apps/web/src/index.css
-index 470d9ed6..cf530c47 100644
+index 470d9ed6..360b6dae 100644
 --- a/apps/web/src/index.css
 +++ b/apps/web/src/index.css
-@@ -187,6 +187,10 @@ html[data-mobile-composer-route-transition="true"]::view-transition-old(t3-mobil
+@@ -187,6 +187,12 @@ html[data-mobile-composer-route-transition="true"]::view-transition-old(t3-mobil
      -apple-system, BlinkMacSystemFont, "Inter Variable", "Segoe UI", system-ui, sans-serif;
    --font-mono:
      ui-monospace, "SF Mono", "SFMono-Regular", Menlo, Consolas, "Liberation Mono", monospace;
 +  --color-usage-line: #a3a5ac;
 +  --color-usage-label: #f8f8f2;
++  --color-usage-hot: #ff5555;
++  --color-usage-reset: #74e8b2;
 +  --color-usage-line-surface: #282a36;
 +  --color-usage-alert: #21222c;
  }
