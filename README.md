@@ -19,13 +19,13 @@ agent spawned  general-purpose: Reply ok
 At the prompt of a Claude Code terminal session:
 
 ```
-/plugin install usage --marketplace Abelolol/claude-usage
+/plugin install usage --marketplace Belolol/claude-usage
 ```
 
 Answer `y` to add the marketplace, then pick a scope. From a shell:
 
 ```
-claude plugin install usage --marketplace Abelolol/claude-usage
+claude plugin install usage --marketplace Belolol/claude-usage
 ```
 
 ## Customize
